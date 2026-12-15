@@ -79,6 +79,52 @@ test("daemon start lock is shared and releases only its own acquisition", () => 
 // A PID far above any macOS or Linux default limit is never a live process.
 const DEAD_PID = 2 ** 30;
 
+const writeStartLock = (stateDir: string, pid: number, createdAt: number) =>
+  fs.writeFileSync(
+    path.join(stateDir, "daemon-start.lock"),
+    `${pid}:${createdAt}:previous-owner`,
+  );
+
+test("a start lock held past the maximum age is reclaimed even when its owner is alive", () => {
+  const stateDir = createTempDir();
+  // A launcher that hung inside its critical section never releases the lock,
+  // and a live PID alone must not keep every other session out forever.
+  writeStartLock(stateDir, process.pid, Date.now() - 61_000);
+
+  const lock = acquireDaemonStartLock({ stateDir, maxLockAgeMs: 60_000 });
+  assert.ok(lock);
+  assert.notEqual(lock.token, "previous-owner");
+  releaseDaemonStartLock(lock);
+
+  const log = fs.readFileSync(path.join(stateDir, "daemon.log"), "utf8");
+  assert.match(log, /reclaimed daemon start lock held past its maximum age/);
+  assert.match(log, new RegExp(`"ownerPid":${process.pid}`));
+});
+
+test("a young start lock held by a live owner is kept", () => {
+  const stateDir = createTempDir();
+  writeStartLock(stateDir, process.pid, Date.now() - 5_000);
+
+  assert.equal(
+    acquireDaemonStartLock({ stateDir, maxLockAgeMs: 60_000 }),
+    undefined,
+  );
+  assert.equal(fs.existsSync(path.join(stateDir, "daemon.log")), false);
+});
+
+test("a hung launcher's late release does not remove the reclaiming owner's lock", () => {
+  const stateDir = createTempDir();
+  const hung = acquireDaemonStartLock({ stateDir });
+  assert.ok(hung);
+  writeStartLock(stateDir, process.pid, Date.now() - 61_000);
+  const reclaimed = acquireDaemonStartLock({ stateDir, maxLockAgeMs: 60_000 });
+  assert.ok(reclaimed);
+
+  releaseDaemonStartLock(hung);
+  assert.equal(acquireDaemonStartLock({ stateDir }), undefined);
+  releaseDaemonStartLock(reclaimed);
+});
+
 // The lock's mtime is set to its creation time, as for an owner that has not
 // refreshed it since.
 const writeDaemonLock = (stateDir: string, pid: number, createdAt: number) => {
