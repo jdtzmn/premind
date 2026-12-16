@@ -4,6 +4,7 @@ import {
   PREMIND_CLOSED_SESSION_RETENTION_MS,
   PREMIND_COMPATIBILITY_LOCK_PATH,
   PREMIND_COMPATIBILITY_MARKER_PATH,
+  PREMIND_DAEMON_LEASE_TTL_MS,
   PREMIND_DAEMON_LOG_PATH,
   PREMIND_DB_PATH,
   PREMIND_LEGACY_DB_PATH,
@@ -359,20 +360,31 @@ async function startDaemon(lock: DaemonLock) {
   if (typeof reapInterval.unref === "function") reapInterval.unref()
 
   let authorityStopping = false
+  let lastAuthorityRenewalAt = Date.now()
   const authorityInterval = setInterval(() => {
     publishDescriptor()
-    const renewedDaemon = server.store.renewDaemonInstanceLease(daemonLease)
-    if (!renewedDaemon) {
+    const now = Date.now()
+    const gapMs = now - lastAuthorityRenewalAt
+    const renewal = server.store.renewAuthority(daemonLease, coordinatorLease, now)
+    if (renewal.outcome === "lost") {
       authorityStopping = true
-      logger.error("daemon instance lease lost; self-demoting")
+      logger.error("daemon authority taken over by another instance; self-demoting", {
+        reason: renewal.reason,
+        sinceLastRenewalMs: gapMs,
+      })
     } else {
-      daemonLease = renewedDaemon
-      const renewedCoordinator = server.store.renewCoordinatorLease(coordinatorLease)
-      if (!renewedCoordinator) {
-        authorityStopping = true
-        logger.error("coordinator lease lost; self-demoting")
-      } else {
-        coordinatorLease = renewedCoordinator
+      daemonLease = renewal.daemon
+      coordinatorLease = renewal.coordinator
+      lastAuthorityRenewalAt = now
+      if (renewal.outcome === "reclaimed") {
+        // The renewal interval is 10s and the lease TTL 30s, so a gap past the
+        // TTL means the process was suspended or its event loop stalled.
+        logger.warn("reclaimed expired daemon authority after a stall", {
+          sinceLastRenewalMs: gapMs,
+          leaseTtlMs: PREMIND_DAEMON_LEASE_TTL_MS,
+          daemonGeneration: renewal.daemon.generation,
+          coordinatorGeneration: renewal.coordinator.generation,
+        })
       }
     }
     if (!authorityStopping) return

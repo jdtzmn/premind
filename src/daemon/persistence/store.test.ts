@@ -3123,6 +3123,115 @@ describe("daemon and coordinator fencing", () => {
     }
   })
 
+  test("renews both leases while the daemon keeps up", () => {
+    const store = createStore()
+    try {
+      const daemon = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-1" }, 1_000)
+      const coordinator = store.claimCoordinatorLease(daemon, 1_000)
+      const renewal = store.renewAuthority(daemon, coordinator, 11_000)
+      assert.equal(renewal.outcome, "renewed")
+      assert.equal(renewal.daemon.generation, daemon.generation)
+      assert.equal(renewal.coordinator.generation, coordinator.generation)
+      assert.ok(renewal.daemon.expiresAt > daemon.expiresAt)
+    } finally {
+      store.close()
+    }
+  })
+
+  test("reclaims expired leases after a stall when nobody else holds them", () => {
+    const store = createStore()
+    try {
+      const daemon = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-1" }, 1_000)
+      const coordinator = store.claimCoordinatorLease(daemon, 1_000)
+      const wake = coordinator.expiresAt + 60_000
+      // Another daemon's startup prune may already have deleted the expired row.
+      assert.equal(store.pruneExpiredDaemonInstanceLeases(wake), 1)
+
+      const renewal = store.renewAuthority(daemon, coordinator, wake)
+      assert.equal(renewal.outcome, "reclaimed")
+      assert.equal(renewal.daemon.instanceId, "daemon-a")
+      assert.ok(renewal.daemon.generation > daemon.generation)
+      assert.ok(renewal.coordinator.generation > coordinator.generation)
+      assert.equal(store.validateDaemonInstanceLease(renewal.daemon, wake), true)
+      assert.equal(store.withCoordinatorLease(renewal.coordinator, () => 42, wake), 42)
+      // The old tokens stay fenced.
+      assert.equal(store.validateDaemonInstanceLease(daemon, wake), false)
+      assert.throws(() => store.withCoordinatorLease(coordinator, () => {}, wake), /COORDINATOR_MOVED/)
+    } finally {
+      store.close()
+    }
+  })
+
+  test("reclaims a coordinator lease that outlived the daemon lease by a moment", () => {
+    const store = createStore()
+    try {
+      const daemon = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-1" }, 1_000)
+      const coordinator = store.claimCoordinatorLease(daemon, 1_005)
+      const now = daemon.expiresAt + 1
+      assert.ok(coordinator.expiresAt > now)
+
+      const renewal = store.renewAuthority(daemon, coordinator, now)
+      assert.equal(renewal.outcome, "reclaimed")
+      assert.equal(store.withCoordinatorLease(renewal.coordinator, () => 42, now), 42)
+    } finally {
+      store.close()
+    }
+  })
+
+  test("reports a lost authority when another daemon took the coordinator", () => {
+    const store = createStore()
+    try {
+      const daemonA = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-1" }, 1_000)
+      const coordinatorA = store.claimCoordinatorLease(daemonA, 1_000)
+      const wake = coordinatorA.expiresAt + 5_000
+      const daemonB = store.claimDaemonInstanceLease({ instanceId: "daemon-b", incarnationNonce: "daemon-b-1" }, wake - 1)
+      const coordinatorB = store.claimCoordinatorLease(daemonB, wake - 1)
+
+      const renewal = store.renewAuthority(daemonA, coordinatorA, wake)
+      assert.equal(renewal.outcome, "lost")
+      if (renewal.outcome !== "lost") return
+      assert.match(renewal.reason, /COORDINATOR_BUSY: daemon-b/)
+      // The failed reclaim rolled back: daemon A did not bump the generation counter or take the lease.
+      assert.equal(store.withCoordinatorLease(coordinatorB, () => 42, wake), 42)
+      assert.equal(store.validateDaemonInstanceLease(daemonA, wake), false)
+    } finally {
+      store.close()
+    }
+  })
+
+  test("reports a lost authority when a different incarnation holds the daemon lease", () => {
+    const store = createStore()
+    try {
+      const daemon = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-1" }, 1_000)
+      const coordinator = store.claimCoordinatorLease(daemon, 1_000)
+      const wake = coordinator.expiresAt + 5_000
+      const reincarnated = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-2" }, wake - 1)
+
+      const renewal = store.renewAuthority(daemon, coordinator, wake)
+      assert.equal(renewal.outcome, "lost")
+      if (renewal.outcome !== "lost") return
+      assert.match(renewal.reason, /DAEMON_MOVED/)
+      assert.equal(store.validateDaemonInstanceLease(reincarnated, wake), true)
+    } finally {
+      store.close()
+    }
+  })
+
+  test("reports a lost authority when the storage epoch moved", () => {
+    const store = createStore()
+    try {
+      const daemon = store.claimDaemonInstanceLease({ instanceId: "daemon-a", incarnationNonce: "daemon-a-1" }, 1_000)
+      const coordinator = store.claimCoordinatorLease(daemon, 1_000)
+      const stale = { ...daemon, storageEpoch: daemon.storageEpoch + 1 }
+      const renewal = store.renewAuthority(stale, { ...coordinator, storageEpoch: stale.storageEpoch }, coordinator.expiresAt + 1)
+      assert.equal(renewal.outcome, "lost")
+      if (renewal.outcome !== "lost") return
+      assert.match(renewal.reason, /STORAGE_EPOCH_MOVED/)
+    } finally {
+      store.close()
+    }
+  })
+
   test("prunes expired daemon instance leases without disturbing live ones", () => {
     const store = createStore()
     try {
