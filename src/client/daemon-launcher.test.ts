@@ -446,3 +446,39 @@ test("a successor that fails to start leaves no stale lock and the next launch r
     "compatible",
   );
 });
+
+test("a launcher starts a daemon past a start lock leaked by a live, hung launcher", async () => {
+  const dir = createTempDir();
+  const socketPath = path.join(dir, "premind.sock");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir);
+  // The 2026-12-14 incident: the owner is alive but never releases the lock.
+  fs.writeFileSync(
+    path.join(stateDir, "daemon-start.lock"),
+    `${process.pid}:${Date.now() - 61_000}:hung-launcher`,
+  );
+  const bundle = path.join(dir, "premind-daemon.mjs");
+  fs.copyFileSync(path.resolve("plugins/premind/generated/premind-daemon.mjs"), bundle);
+
+  await createDaemonLauncher({
+    daemonEntry: bundle,
+    socketPath,
+    stateDir,
+    nodeExecutable: process.execPath,
+    cwd: dir,
+    env: { NODE_PATH: "" },
+    startupTimeoutMs: 5_000,
+    retryMs: 25,
+    build: { version: "0.1.0", buildTime: 1 },
+    onDiagnostic: (diagnostic) => {
+      if (diagnostic.phase === "daemon-started" && diagnostic.spawnPid) {
+        childPids.push(diagnostic.spawnPid);
+      }
+    },
+  })();
+
+  assert.equal(
+    (await inspectDaemon(socketPath, CODEX_REQUIRED_DAEMON_OPERATIONS)).status,
+    "compatible",
+  );
+});

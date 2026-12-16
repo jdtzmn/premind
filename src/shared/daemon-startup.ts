@@ -11,6 +11,10 @@ import {
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 250;
 const DEFAULT_STALE_LOCK_MS = 10_000;
+// A launcher holds the start lock for one startup attempt: a few probes, an
+// optional handover, and a socket wait of about 6s. A live owner past this age
+// is hung, and a live PID alone must not keep every other session locked out.
+const DEFAULT_MAX_LOCK_AGE_MS = 60_000;
 
 export const CLAUDE_REQUIRED_DAEMON_OPERATIONS = [
   "registerClaudeSession",
@@ -80,12 +84,61 @@ const lockIsStale = (lockPath: string, staleLockMs: number) => {
   }
 };
 
+// Only the start lock is age-bounded: it guards one startup attempt. The daemon
+// lock is held for the daemon's whole life and stays tied to owner liveness.
+type StaleLock = { owner?: StartLockOwner; overAge: boolean };
+
+const staleLock = (
+  lockPath: string,
+  staleLockMs: number,
+  maxLockAgeMs: number,
+): StaleLock | undefined => {
+  const owner = readLockOwner(lockPath);
+  if (owner && Date.now() - owner.createdAt > maxLockAgeMs) {
+    return { owner, overAge: true };
+  }
+  if (owner && isProcessAlive(owner.pid)) return undefined;
+  try {
+    return Date.now() - fs.statSync(lockPath).mtimeMs > staleLockMs
+      ? { owner, overAge: false }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// Best effort: a leaked lock should be visible in the daemon log, but failing
+// to write the log must never block startup.
+const logReclaimedLock = (stateDir: string, owner: StartLockOwner) => {
+  try {
+    fs.appendFileSync(
+      path.join(stateDir, "daemon.log"),
+      `${JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "warn",
+        pid: process.pid,
+        service: "daemon.start-lock",
+        message: "reclaimed daemon start lock held past its maximum age",
+        extra: {
+          ownerPid: owner.pid,
+          ownerAlive: isProcessAlive(owner.pid),
+          ageMs: Date.now() - owner.createdAt,
+        },
+      })}\n`,
+    );
+  } catch {
+    // Diagnostics only.
+  }
+};
+
 export const acquireDaemonStartLock = ({
   stateDir = PREMIND_STATE_DIR,
   staleLockMs = DEFAULT_STALE_LOCK_MS,
+  maxLockAgeMs = DEFAULT_MAX_LOCK_AGE_MS,
 }: {
   stateDir?: string;
   staleLockMs?: number;
+  maxLockAgeMs?: number;
 } = {}): DaemonStartLock | undefined => {
   fs.mkdirSync(stateDir, { recursive: true });
   const lockPath = path.join(stateDir, "daemon-start.lock");
@@ -102,9 +155,11 @@ export const acquireDaemonStartLock = ({
       return { ...owner, fd, path: lockPath };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (!lockIsStale(lockPath, staleLockMs)) return undefined;
+      const stale = staleLock(lockPath, staleLockMs, maxLockAgeMs);
+      if (!stale) return undefined;
       try {
         fs.unlinkSync(lockPath);
+        if (stale.overAge && stale.owner) logReclaimedLock(stateDir, stale.owner);
       } catch (unlinkError) {
         if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT")
           return undefined;
