@@ -109,6 +109,14 @@ export type CoordinatorLeaseToken = {
 	expiresAt: number;
 };
 
+export type AuthorityRenewal =
+	| {
+			outcome: "renewed" | "reclaimed";
+			daemon: DaemonInstanceLeaseToken;
+			coordinator: CoordinatorLeaseToken;
+	  }
+	| { outcome: "lost"; reason: string };
+
 type DaemonInstanceLeaseRow = {
 	instance_id: string;
 	incarnation_nonce: string;
@@ -539,6 +547,75 @@ export class StateStore {
 			if ((result.changes as number) !== 1) throw new Error("COORDINATOR_MOVED: background-coordinator");
 			return { resourceKey: "background-coordinator", ownerInstanceId: nextDaemon.instanceId, ownerGeneration: nextDaemon.generation, storageEpoch: nextDaemon.storageEpoch, generation, expiresAt };
 		});
+	}
+
+	/**
+	 * Renews the daemon and coordinator leases together. A process that was
+	 * suspended or stalled past the TTL finds both expired, but nobody else holds
+	 * them, so it takes them back under new generations (which fence anything
+	 * still running on the old tokens). It only reports `lost` when another
+	 * instance really took over: a live coordinator owner, a different daemon
+	 * incarnation, or a moved storage epoch.
+	 */
+	renewAuthority(
+		daemon: DaemonInstanceLeaseToken,
+		coordinator: CoordinatorLeaseToken,
+		now = Date.now(),
+	): AuthorityRenewal {
+		try {
+			return this.transaction(() => {
+				const renewedDaemon = this.renewDaemonInstanceLease(daemon, now);
+				if (renewedDaemon) {
+					const renewedCoordinator = this.renewCoordinatorLease(coordinator, now);
+					if (renewedCoordinator) {
+						return { outcome: "renewed", daemon: renewedDaemon, coordinator: renewedCoordinator };
+					}
+				}
+				const nextDaemon = renewedDaemon || this.reclaimDaemonInstanceLease(daemon, now);
+				return {
+					outcome: "reclaimed",
+					daemon: nextDaemon,
+					coordinator: this.reclaimCoordinatorLease(coordinator, nextDaemon, now),
+				};
+			});
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			if (/^(STORAGE_EPOCH_MOVED|DAEMON_MOVED|COORDINATOR_BUSY)/.test(reason)) {
+				return { outcome: "lost", reason };
+			}
+			throw error;
+		}
+	}
+
+	private reclaimDaemonInstanceLease(
+		daemon: DaemonInstanceLeaseToken,
+		now: number,
+	): DaemonInstanceLeaseToken {
+		const existing = this.db
+			.prepare(`SELECT * FROM daemon_instance_leases WHERE instance_id = ?`)
+			.get(daemon.instanceId) as DaemonInstanceLeaseRow | undefined;
+		const takenOver = existing !== undefined && existing.expires_at > now &&
+			(existing.incarnation_nonce !== daemon.incarnationNonce || existing.generation !== daemon.generation);
+		if (takenOver) throw new Error(`DAEMON_MOVED: ${daemon.instanceId}`);
+		return this.claimDaemonInstanceLease({
+			instanceId: daemon.instanceId,
+			incarnationNonce: daemon.incarnationNonce,
+			storageEpoch: daemon.storageEpoch,
+		}, now);
+	}
+
+	private reclaimCoordinatorLease(
+		coordinator: CoordinatorLeaseToken,
+		nextDaemon: DaemonInstanceLeaseToken,
+		now: number,
+	): CoordinatorLeaseToken {
+		try {
+			// Still unexpired and ours: the daemon lease lapsed a moment before it did.
+			return this.transferCoordinatorLease(coordinator, nextDaemon, now);
+		} catch (error) {
+			if (!(error instanceof Error) || !error.message.startsWith("COORDINATOR_MOVED")) throw error;
+		}
+		return this.claimCoordinatorLease(nextDaemon, now);
 	}
 
 	withCoordinatorLease<T>(
